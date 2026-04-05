@@ -246,6 +246,13 @@ class PeftConfigMixin(PushToHubMixin):
         model_id: str,
         **hf_hub_download_kwargs,
     ):
+        # huggingface_hub removed `use_auth_token` in favor of `token`.
+        # Normalize here so older caller kwargs still work with newer hub versions.
+        if "use_auth_token" in hf_hub_download_kwargs:
+            use_auth_token = hf_hub_download_kwargs.pop("use_auth_token")
+            if hf_hub_download_kwargs.get("token") is None and use_auth_token is not None:
+                hf_hub_download_kwargs["token"] = use_auth_token
+
         subfolder = hf_hub_download_kwargs.get("subfolder", None)
 
         path = os.path.join(model_id, subfolder) if subfolder is not None else model_id

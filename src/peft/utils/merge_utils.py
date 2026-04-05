@@ -216,96 +216,87 @@ def ties(
 
 
 #### Todo: Add new methods, reuse modules in other algorithms ####
-#### e.g. if you want to implement “sce” algorithm ####
-"""
+#### e.g. implement `sce` algorithm ####
+def sce_weight(task_tensors: torch.Tensor) -> torch.Tensor:
+    """
+    Compute task-level weights for SCE from tensor energy.
+
+    Args:
+        task_tensors (`torch.Tensor`): Stacked task tensors with shape [num_tasks, ...].
+
+    Returns:
+        `torch.Tensor`: Normalized task weights with shape [num_tasks].
+    """
+    reduce_dims = tuple(range(1, task_tensors.dim()))
+    weights = torch.mean(task_tensors.square(), dim=reduce_dims)
+    weight_sum = weights.sum()
+    if weight_sum.abs() < 1e-12:
+        return torch.ones_like(weights) / weights.shape[0]
+    return weights / weight_sum
+
+
+def sce_mask(task_tensors: torch.Tensor, density: float, mask_dtype: Optional[torch.dtype] = None) -> torch.Tensor:
+    """
+    Build variance-based top-k mask used by SCE sparsification.
+
+    Args:
+        task_tensors (`torch.Tensor`): Stacked task tensors with shape [num_tasks, ...].
+        density (`float`): Fraction of non-zero-variance locations to keep.
+        mask_dtype (`torch.dtype`, optional): Output dtype for mask.
+
+    Returns:
+        `torch.Tensor`: Mask with shape task_tensors.shape[1:].
+    """
+    if density <= 0:
+        return torch.zeros_like(task_tensors[0], dtype=mask_dtype)
+    if density >= 1:
+        return torch.ones_like(task_tensors[0], dtype=mask_dtype)
+
+    var = torch.var(task_tensors, dim=0, unbiased=False)
+    nonzero = int(torch.count_nonzero(var).item())
+    k = int(nonzero * density)
+    if k == 0:
+        return torch.zeros_like(var, dtype=mask_dtype)
+
+    _, indices = torch.topk(var.abs().reshape(-1), k=k, largest=True)
+    mask = torch.zeros_like(var, dtype=mask_dtype)
+    mask.reshape(-1)[indices] = 1
+    return mask
+
+
 def sce(
     task_tensors: List[torch.Tensor],
     density: float = 1.0,
     majority_sign_method: Literal["total", "frequency"] = "total",
 ) -> torch.Tensor:
-    '''
-    Merge the task tensors using `sce`. Reference: paper-"https://arxiv.org/abs/2408.07990", github-"https://github.com/arcee-ai/mergekit/blob/main/mergekit/merge_methods/sce.py"
+    """
+    Merge task tensors using SCE (Select, Compute, Elect-sign).
 
     Args:
-        task_tensors(`List[torch.Tensor]`):The task tensors to merge.
-        density (`float`):The fraction of values to preserve. Should be in [0,1].
-        majority_sign_method (`str`):
-            The method to use to get the majority sign mask. Should be one of ["total", "frequency"].
+        task_tensors(`List[torch.Tensor]`): The task tensors to merge.
+        density (`float`): Fraction of selected high-variance parameter locations.
+        majority_sign_method (`str`): Method to compute majority sign mask.
 
     Returns:
         `torch.Tensor`: The merged tensor.
-    '''
-    # S: select top-k variance elements in matrices (among different task vectors) v.s. TIES (pruning individually)
-    # C: sum of squares of elements to obtain merging coefficient for each target LLM
-    # E: filter elements with minority directions
-    
-    ## Stack all task tensors into a single tensor of shape [num_tasks, ...]
+    """
+    task_tensors = torch.stack(task_tensors, dim=0)
 
-    ## If density < 1.0, apply a variance-based selection mask to sparsify the merge.
-        ## sce_mask() selects top-k elements (by variance) per dimension across tasks to keep.
-        ## Apply the binary mask across all task tensors.
-    
-    ## Compute a binary mask indicating majority sign agreement per element across task vectors. (reuse)
-    
-    ## Compute task-specific weights with sce_weight()
-    
-    ## Reshape weights to match dimensions of task_tensors for broadcasting.
-    
-    ## Apply the majority sign agreement mask to the task weights. Erase contributions from parameters that violate majority sign consensus.
-    
-    ## Weighted summation of masked task tensors to create a merged task tensor.
+    if density < 1.0:
+        selection_mask = sce_mask(task_tensors, density, mask_dtype=task_tensors.dtype)
+        task_tensors = task_tensors * selection_mask.unsqueeze(0)
 
-    ## Normalize the merged tensor by the sum of weights at each parameter position. Use clamp(min=1e-6) to avoid division by zero when all weights are erased.
+    majority_sign_mask = calculate_majority_sign_mask(task_tensors, method=majority_sign_method)
+    weights = sce_weight(task_tensors)
+    weights = reshape_weight_task_tensors(task_tensors, weights)
 
-    return
-    
-def sce_weight(task_tensors: torch.Tensor) -> torch.Tensor:
-	# Implementation of C step
-    
-    # Compute squared magnitude (energy) per task
-    weights = torch.mean(task_tensors**2, dim=list(range(1, task_tensors.dim())))
-	
-    # Sum all weights to normalize
-    weight_sum = torch.sum(weights).item()
-    
-    # Handle edge case: if all task tensors are 0, fallback to uniform weights
-    if abs(weight_sum) < 1e-6:
-        return torch.ones_like(weights) / weights.shape[0]
-	
-    # Normalize to form a probability distribution over tasks
-    return weights / weight_sum
+    weighted_task_tensors = task_tensors * weights
+    masked_weighted_task_tensors = weighted_task_tensors * majority_sign_mask.to(weighted_task_tensors.dtype)
+    masked_weights = weights * majority_sign_mask.to(weights.dtype)
 
-def sce_mask(task_tensors: torch.Tensor, density: float, mask_dtype: Optional[torch.dtype] = None):
-    # Implementation of S step (sce_mask)
-    
-    # If density is zero, mask out everything 
-    if density <= 0:
-        return torch.zeros_like(task_tensors, dtype=mask_dtype)
-    
-    # If density is one, keep everything
-    if density >= 1:
-        return torch.ones_like(task_tensors, dtype=mask_dtype)
-    
-    # Compute variance over the task dimension for each parameter
-    var = torch.var(task_tensors, dim=0, unbiased=False)
-    
-    # Count how many parameters have non-zero variance
-    nonzero = torch.count_nonzero(var)
-    
-    # Compute number of parameters to keep based on density
-    k = int(nonzero * density)
-    if k == 0:
-        return torch.zeros_like(task_tensors, dtype=mask_dtype)
-    
-    # Select the indices of top-k variances
-    _, indices = torch.topk(var.abs().view(-1), k=k, largest=True)
-    
-    # Build binary mask with 1s in selected indices 
-    mask = torch.zeros_like(var, dtype=mask_dtype)
-    mask.view(-1)[indices] = 1
-    return mask
-
-"""
+    mixed_task_tensors = masked_weighted_task_tensors.sum(dim=0)
+    normalizer = masked_weights.sum(dim=0).clamp(min=1e-6)
+    return mixed_task_tensors / normalizer
 
 
 def dare_linear(task_tensors: List[torch.Tensor], weights: torch.Tensor, density: float) -> torch.Tensor:
